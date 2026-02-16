@@ -15,6 +15,7 @@ TELEGRAM COMMANDS:
 
 import time
 import math
+import json
 import logging
 import threading
 import requests
@@ -26,10 +27,10 @@ from binance.exceptions import BinanceAPIException
 # ─────────────────────────────────────────────────────
 #  ★ FILL IN YOUR 4 KEYS HERE ★
 # ─────────────────────────────────────────────────────
-BINANCE_API_KEY    = "PASTE_YOUR_BINANCE_API_KEY"
-BINANCE_API_SECRET = "PASTE_YOUR_BINANCE_API_SECRET"
-TELEGRAM_BOT_TOKEN = "PASTE_YOUR_TELEGRAM_BOT_TOKEN"
-TELEGRAM_CHAT_ID   = "PASTE_YOUR_TELEGRAM_CHAT_ID"
+BINANCE_API_KEY    = "YOUR_BINANCE_API_PUBLIC_KEY"
+BINANCE_API_SECRET = "YOUR_BINANCE_API_SECRET_KEY"
+TELEGRAM_BOT_TOKEN = "YOUR_TELEGRAM_BOT_TOKEN"
+TELEGRAM_CHAT_ID   = "YOUR_TELEGRAM_CHAT_ID"
 
 # ─────────────────────────────────────────────────────
 #  FIXED SETTINGS (never changes)
@@ -37,6 +38,7 @@ TELEGRAM_CHAT_ID   = "PASTE_YOUR_TELEGRAM_CHAT_ID"
 SYMBOL       = "1000SHIBUSDT"
 LEVERAGE     = 5       # Fixed 5x
 CAPITAL_PCT  = 10      # Fixed 10% of wallet
+TRADES_FILE  = "trades.json"   # Persistent trade history
 
 # ─────────────────────────────────────────────────────
 #  LOGGING
@@ -60,6 +62,8 @@ state = {
     "open_qty":       0,       # Qty of open position
     "entry_price":    0,       # Entry price of open position
     "tp_set":         False,   # Whether TP has been set
+    "entry_time":     None,    # Datetime when position was opened
+    "trade_history":  [],      # List of completed trades (in-memory)
 }
 
 
@@ -1008,6 +1012,170 @@ def get_mtf_data():
 
 
 # ═══════════════════════════════════════════════════
+#  TRADE HISTORY — Persistent (trades.json)
+# ═══════════════════════════════════════════════════
+
+def save_trades():
+    """
+    Write trade_history to trades.json.
+    Datetimes are serialised to ISO strings for JSON compatibility.
+    """
+    try:
+        records = []
+        for t in state["trade_history"]:
+            r = t.copy()
+            # Convert datetime objects → ISO strings
+            if isinstance(r.get("entry_time"), datetime):
+                r["entry_time"] = r["entry_time"].isoformat()
+            if isinstance(r.get("close_time"), datetime):
+                r["close_time"] = r["close_time"].isoformat()
+            records.append(r)
+        with open(TRADES_FILE, "w") as f:
+            json.dump(records, f, indent=2)
+        log.info(f"💾 Saved {len(records)} trades to {TRADES_FILE}")
+    except Exception as e:
+        log.error(f"Failed to save trades: {e}")
+
+
+def load_trades():
+    """
+    Load trade_history from trades.json on startup.
+    Converts ISO date strings back to datetime objects.
+    """
+    try:
+        with open(TRADES_FILE, "r") as f:
+            records = json.load(f)
+        trades = []
+        for r in records:
+            # Convert ISO strings → datetime objects
+            for key in ("entry_time", "close_time"):
+                if isinstance(r.get(key), str):
+                    r[key] = datetime.fromisoformat(r[key])
+            trades.append(r)
+        state["trade_history"] = trades
+        log.info(f"📂 Loaded {len(trades)} trades from {TRADES_FILE}")
+    except FileNotFoundError:
+        log.info(f"📂 No {TRADES_FILE} found — starting fresh")
+        state["trade_history"] = []
+    except Exception as e:
+        log.error(f"Failed to load trades: {e}")
+        state["trade_history"] = []
+
+
+def record_trade(entry_price, close_price, qty, entry_time, close_time, close_type):
+    """
+    Save a completed trade to history + persist to trades.json.
+    close_type = "TP" | "MANUAL"
+    """
+    # ── Calculate duration ──
+    duration_secs = (close_time - entry_time).total_seconds()
+    hours         = int(duration_secs // 3600)
+    minutes       = int((duration_secs % 3600) // 60)
+    if hours > 0:
+        duration_str = f"{hours}h {minutes}m"
+    else:
+        duration_str = f"{minutes}m"
+
+    # ── Calculate PnL (fees included: 0.04% per side) ──
+    fee_rate  = 0.0004
+    raw_pnl   = (entry_price - close_price) * qty
+    entry_fee = entry_price * qty * fee_rate
+    close_fee = close_price * qty * fee_rate
+    net_pnl   = raw_pnl - entry_fee - close_fee
+    pnl_pct   = ((entry_price - close_price) / entry_price) * 100
+
+    trade = {
+        "num":          len(state["trade_history"]) + 1,
+        "entry_price":  entry_price,
+        "close_price":  close_price,
+        "qty":          qty,
+        "entry_time":   entry_time,
+        "close_time":   close_time,
+        "duration":     duration_str,
+        "net_pnl":      round(net_pnl, 2),
+        "pnl_pct":      round(pnl_pct, 2),
+        "close_type":   close_type,
+    }
+
+    state["trade_history"].append(trade)
+    save_trades()    # ← persist immediately after every trade
+    log.info(f"Trade #{trade['num']} recorded & saved: {net_pnl:+.2f} USDT | {close_type}")
+    return trade
+
+
+def format_trade(t):
+    """Format a single trade as a Telegram message block."""
+    pnl_emoji  = "✅" if t["net_pnl"] >= 0 else "❌"
+    type_tag   = "🎯 TP Hit" if t["close_type"] == "TP" else "🔴 Manual Close"
+
+    # Handle both datetime objects and ISO strings (loaded from JSON)
+    et = t["entry_time"]
+    ct = t["close_time"]
+    if isinstance(et, str):
+        et = datetime.fromisoformat(et)
+    if isinstance(ct, str):
+        ct = datetime.fromisoformat(ct)
+
+    entry_str = et.strftime("%d %b %H:%M")
+    close_str = ct.strftime("%d %b %H:%M")
+
+    return (
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"📋 <b>Trade #{t['num']}</b>  {type_tag}\n"
+        f"📌 Entry:  <b>{t['entry_price']}</b>  |  {entry_str}\n"
+        f"🏁 Close:  <b>{t['close_price']}</b>  |  {close_str}\n"
+        f"⏱ Duration: <b>{t['duration']}</b>\n"
+        f"{pnl_emoji} PnL: <b>{t['net_pnl']:+.2f} USDT  ({t['pnl_pct']:+.2f}%)</b>"
+    )
+
+
+def cmd_history():
+    """Show last 5 completed trades + summary stats."""
+    history = state["trade_history"]
+
+    if not history:
+        send_telegram(
+            "📋 <b>Trade History</b>\n\n"
+            "No completed trades yet.\n"
+            "Open your first position with /short"
+        )
+        return
+
+    # ── Last 5 trades (most recent first) ──
+    recent    = list(reversed(history[-5:]))
+    total     = len(history)
+    wins      = sum(1 for t in history if t["net_pnl"] > 0)
+    losses    = total - wins
+    total_pnl = sum(t["net_pnl"] for t in history)
+    win_rate  = (wins / total * 100) if total > 0 else 0
+    best      = max(history, key=lambda t: t["net_pnl"])
+    worst     = min(history, key=lambda t: t["net_pnl"])
+
+    # ── Build trade blocks ──
+    trades_text = "\n\n".join(format_trade(t) for t in recent)
+
+    # ── Summary footer ──
+    summary_emoji = "💰" if total_pnl >= 0 else "📉"
+    summary = (
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"📊 <b>Summary  ({total} trades)</b>\n"
+        f"   Win rate:   <b>{win_rate:.0f}%</b>  ({wins}W / {losses}L)\n"
+        f"   {summary_emoji} Total PnL: <b>{total_pnl:+.2f} USDT</b>\n"
+        f"   🏆 Best:    <b>{best['net_pnl']:+.2f} USDT</b>  (Trade #{best['num']})\n"
+        f"   💀 Worst:   <b>{worst['net_pnl']:+.2f} USDT</b>  (Trade #{worst['num']})\n"
+        f"   💾 <i>Saved in trades.json</i>"
+    )
+
+    showing = f"last {len(recent)} of {total}" if total > 5 else f"{total} trade{'s' if total > 1 else ''}"
+
+    send_telegram(
+        f"📋 <b>Trade History</b>  <i>({showing})</i>\n\n"
+        f"{trades_text}\n\n"
+        f"{summary}"
+    )
+
+
+# ═══════════════════════════════════════════════════
 #  COMMAND HANDLERS
 # ═══════════════════════════════════════════════════
 
@@ -1110,6 +1278,8 @@ def cmd_help():
         "📐 <b>/calc 0.0064 0.0065</b>  — Multi-price analysis\n"
         "📊 <b>/status</b>  — Position & PnL\n"
         "💰 <b>/balance</b>  — Wallet balance\n"
+        "₿  <b>/btc</b>  — Bitcoin price + 1D high/low\n"
+        "📋 <b>/history</b>  — Last 5 trades + total PnL\n"
         "━━━━━━━━━━━━━━━━━━\n"
         "⚙️ Fixed: 5x leverage | 10% capital"
     )
@@ -1469,6 +1639,7 @@ def cmd_short():
         state["open_qty"]       = qty
         state["entry_price"]    = price
         state["tp_set"]         = False
+        state["entry_time"]     = datetime.now()
 
         # ── Quick indicator snapshot ──
         try:
@@ -1596,6 +1767,7 @@ def cmd_tp(args):
         # ── Update state ──
         state["waiting_for_tp"] = False
         state["tp_set"]         = True
+        state["tp_price"]       = tp_rounded
 
         send_telegram(
             f"✅ <b>Take Profit SET!</b>\n\n"
@@ -1667,6 +1839,79 @@ def cmd_balance():
         )
     except Exception as e:
         send_telegram(f"❌ Error: {e}")
+
+
+def cmd_btc():
+    """Show Bitcoin current price + today's 1D candle high and low."""
+    try:
+        # ── Fetch BTC 1D candle (current day) ──
+        klines = client.get_klines(
+            symbol   = "BTCUSDT",
+            interval = Client.KLINE_INTERVAL_1DAY,
+            limit    = 2          # today + yesterday
+        )
+
+        today     = klines[-1]    # current open candle
+        yesterday = klines[-2]    # fully closed candle
+
+        day_open  = float(today[1])
+        day_high  = float(today[2])
+        day_low   = float(today[3])
+        day_close = float(today[4])   # latest price (updates live)
+        prev_close = float(yesterday[4])
+
+        # ── Price change from yesterday's close ──
+        change_usd = day_close - prev_close
+        change_pct = (change_usd / prev_close) * 100
+        change_emoji = "🟢" if change_usd >= 0 else "🔴"
+        change_sign  = "+" if change_usd >= 0 else ""
+
+        # ── Distance from high and low ──
+        dist_from_high = ((day_high - day_close) / day_close) * 100
+        dist_from_low  = ((day_close - day_low)  / day_close) * 100
+
+        # ── Day range size ──
+        day_range     = day_high - day_low
+        day_range_pct = (day_range / day_low) * 100
+
+        # ── Position in range (0% = at low, 100% = at high) ──
+        if day_range > 0:
+            range_pos = ((day_close - day_low) / day_range) * 100
+            filled    = int(range_pos / 10)
+            gauge     = "░" * filled + "▓" + "░" * (9 - filled)
+        else:
+            range_pos = 50
+            gauge     = "░░░░░▓░░░░"
+
+        # ── BTC context for SHIB trading ──
+        if change_pct <= -2:
+            btc_context = "🔴 BTC dumping — good environment for SHIB shorts"
+        elif change_pct <= -0.5:
+            btc_context = "🟠 BTC slightly down — supports short bias"
+        elif change_pct <= 0.5:
+            btc_context = "⚪ BTC flat — neutral for SHIB"
+        elif change_pct <= 2:
+            btc_context = "🟡 BTC slightly up — be careful with shorts"
+        else:
+            btc_context = "🟢 BTC pumping — avoid shorting SHIB"
+
+        send_telegram(
+            f"₿ <b>Bitcoin — 1D Candle</b>\n\n"
+            f"💲 Price: <b>${day_close:,.2f}</b>  "
+            f"{change_emoji} {change_sign}{change_pct:.2f}% ({change_sign}${change_usd:,.0f})\n\n"
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"📈 Day High:  <b>${day_high:,.2f}</b>  ({dist_from_high:.2f}% above)\n"
+            f"📉 Day Low:   <b>${day_low:,.2f}</b>   ({dist_from_low:.2f}% below)\n"
+            f"🔓 Day Open:  <b>${day_open:,.2f}</b>\n"
+            f"📏 Range:     <b>${day_range:,.0f}</b>  ({day_range_pct:.2f}%)\n\n"
+            f"   Low  [{gauge}]  High\n"
+            f"   Position in range: <b>{range_pos:.0f}%</b>\n"
+            f"━━━━━━━━━━━━━━━━━━\n\n"
+            f"💡 {btc_context}"
+        )
+
+    except Exception as e:
+        send_telegram(f"❌ Error fetching BTC data: {e}")
 
 
 def cmd_calc(args):
@@ -1870,11 +2115,23 @@ def cmd_close():
         pnl     = (entry_price - price) * qty
         pnl_pct = ((entry_price - price) / entry_price) * 100
 
+        # ── Record trade in history ──
+        if state.get("entry_time"):
+            record_trade(
+                entry_price = entry_price,
+                close_price = price,
+                qty         = qty,
+                entry_time  = state["entry_time"],
+                close_time  = datetime.now(),
+                close_type  = "MANUAL"
+            )
+
         # Reset state
         state["waiting_for_tp"] = False
         state["open_qty"]       = 0
         state["entry_price"]    = 0
         state["tp_set"]         = False
+        state["entry_time"]     = None
 
         send_telegram(
             f"🔴 <b>Position CLOSED!</b>\n\n"
@@ -1907,17 +2164,51 @@ def tp_monitor():
 
             # Detect when position closes (TP hit or manual close)
             if was_in_position and not in_pos:
-                send_telegram(
-                    f"✅ <b>Take Profit HIT!</b>\n\n"
-                    f"Position closed automatically.\n"
-                    f"Check /balance for updated wallet.\n\n"
-                    f"Ready for next trade! Send /short when ready."
-                )
+                close_time  = datetime.now()
+                saved_entry = state.get("entry_price", 0)
+                saved_qty   = state.get("open_qty", 0)
+                saved_time  = state.get("entry_time")
+
+                # ── Record trade in history ──
+                trade = None
+                if saved_entry and saved_qty and saved_time:
+                    tp_price = state.get("tp_price", saved_entry)   # use TP price if set
+                    trade = record_trade(
+                        entry_price = saved_entry,
+                        close_price = tp_price,
+                        qty         = saved_qty,
+                        entry_time  = saved_time,
+                        close_time  = close_time,
+                        close_type  = "TP"
+                    )
+
+                # ── Build notification ──
+                if trade:
+                    pnl_emoji = "💰" if trade["net_pnl"] >= 0 else "📉"
+                    send_telegram(
+                        f"✅ <b>Take Profit HIT!</b>\n\n"
+                        f"📌 Entry:  <b>{trade['entry_price']}</b>\n"
+                        f"🎯 Closed: <b>{trade['close_price']}</b>\n"
+                        f"⏱ Duration: <b>{trade['duration']}</b>\n"
+                        f"{pnl_emoji} PnL: <b>{trade['net_pnl']:+.2f} USDT  ({trade['pnl_pct']:+.2f}%)</b>\n\n"
+                        f"Trade #{trade['num']} recorded. Send /history to review.\n"
+                        f"Ready for next trade! Send /short when ready."
+                    )
+                else:
+                    send_telegram(
+                        f"✅ <b>Take Profit HIT!</b>\n\n"
+                        f"Position closed automatically.\n"
+                        f"Check /balance for updated wallet.\n\n"
+                        f"Ready for next trade! Send /short when ready."
+                    )
+
                 # Reset state
                 state["waiting_for_tp"] = False
                 state["open_qty"]       = 0
                 state["entry_price"]    = 0
                 state["tp_set"]         = False
+                state["entry_time"]     = None
+                state["tp_price"]       = None
 
             was_in_position = in_pos
 
@@ -1988,6 +2279,8 @@ def telegram_listener():
                 elif command == "/calc":   cmd_calc(args)
                 elif command == "/status": cmd_status()
                 elif command == "/balance":cmd_balance()
+                elif command == "/btc":    cmd_btc()
+                elif command == "/history":cmd_history()
                 elif command in ("/help", "/start"):
                     cmd_help()
                 else:
@@ -2018,11 +2311,16 @@ def main():
 
     connect()
 
+    # Load trade history from disk
+    load_trades()
+    trade_count = len(state["trade_history"])
+
     send_telegram(
         "🚀 <b>SHIB Short Bot is Ready!</b>\n\n"
         f"⚙️ Fixed settings:\n"
         f"   ⚡ Leverage: <b>{LEVERAGE}x</b>\n"
         f"   💼 Capital: <b>{CAPITAL_PCT}% of wallet</b>\n\n"
+        f"📋 Trade history: <b>{trade_count} trade{'s' if trade_count != 1 else ''} loaded</b>\n\n"
         "When you see your setup on the chart:\n"
         "1️⃣ Send <b>/short</b> → Opens position\n"
         "2️⃣ Send <b>/tp 0.00650</b> → Sets your TP\n\n"
